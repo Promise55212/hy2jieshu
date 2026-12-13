@@ -37,6 +37,8 @@ PLACEHOLDER = ipaddress.IPv4Interface("10.66.66.1/24")
 NAT_REF = "e4b244fd42306968c3c25e6441262779cdaf5191"
 NAT_SHA = "86464dee1caa60572069b5b0c21e8d756a12b9fa8a41a3757b991ce3a5c71422"
 COORDINATOR_SHA = "16cb42f162fee310b3bd5bc37dcac5830cc44eee3558126bb3ee111ef37248de"
+# Only for existing managed exits. The upstream build differs in its callback URL.
+EXIT_COORDINATOR_SHAS = (COORDINATOR_SHA, "9f7ceb164df70a1d2008e54de762ed52be972975a9702f3e65ff3afd8123b625")
 
 
 def run(*argv, capture=False, check=True, data=None, timeout=45):
@@ -230,6 +232,14 @@ def health(timeout=15):
     print(f"OK EXIT_IP={ipaddress.IPv4Address(address)}")
 
 
+def existing_exit_check():
+    return (
+        f'sum=$(sha256sum {SHARED}) || exit 1; '
+        f'case "${{sum%% *}}" in {"|".join(EXIT_COORDINATOR_SHAS)}) ;; '
+        '*) echo "WireGuard 协调器 SHA256 不匹配。" >&2; exit 1 ;; esac; '
+    )
+
+
 def enrollment_command(args):
     engine = coordinator()
     interface = engine["Interface"](IFACE)
@@ -259,8 +269,9 @@ def enrollment_command(args):
         f'curl --proto =https -fsSL --retry 3 {base}/nat.sh -o "$d/nat.sh"; '
         f'curl --proto =https -fsSL --retry 3 {base}/wg-reconcile.py -o "$d/wg-reconcile.py"; '
         f'printf "%s  %s\\n" {NAT_SHA} "$d/nat.sh" {COORDINATOR_SHA} "$d/wg-reconcile.py" | sha256sum -c; '
-        f'WG_LISTEN_PORT=51821 JIESHU_WG_REF={NAT_REF} bash "$d/nat.sh" init; fi; '
+        f'WG_LISTEN_PORT=51821 JIESHU_WG_REF={NAT_REF} bash "$d/nat.sh" init; '
         f'printf "%s  %s\\n" {COORDINATOR_SHA} {SHARED} | sha256sum -c; '
+        f'else {existing_exit_check()}fi; '
         f'receipt=$(WG_NAT_ENDPOINT={shlex.quote(nat_endpoint)} {enroll}); '
         'printf "%s\\n" "【第 2 次复制】请在原 VPS 上以 root 完整执行下行。"; '
         f'printf "hy2jieshu wg apply %s %s\\n" {shlex.quote(state["identity"])} '
