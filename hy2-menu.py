@@ -397,11 +397,19 @@ def scope(api, p, family, target, selected, *, addresses=(), creating=False, rem
         if answer not in ("1", "2"):
             raise api.Failure("已取消")
         bound = answer == "1"
+    if family == "guard" and native and target["main"] and not owners:
+        bound = False  # Permanent HY2 UDP rules historically have no instance tag.
     if not batch:
         print(f"端口 {p} · " + ("节点专属" if bound else "独立端口") +
               (f" · {len(rows)} 条" if rows else " · 新建"))
     if family == "guard":
-        return {"HY2_GUARD_OWNER": token if bound else "-", "HY2_GUARD_VERSION":version}, state
+        plan = {"HY2_GUARD_OWNER": token if bound else "-", "HY2_GUARD_VERSION":version}
+        if native and target["main"]:
+            other, kind, pending = HELPER["principal"](int(p))
+            if other != "-" and (kind != "主节点" or pending):
+                raise api.Failure("端口同时存在其他受管实例")
+            plan["HY2_PEER"] = other
+        return plan, state
     if native and family == "limit":
         return {"JIESHU_EXPECT_POLICY":json.dumps(data), "HY2_SCOPE":"node" if bound else "port"}, data
     return {"JIESHU_FAMILY":family,"JIESHU_TARGET":token if bound else "-", "JIESHU_VERSION":version}, data
@@ -429,7 +437,7 @@ def dispatch(api, p, target, env, operation, addresses=()):
             action = {"pause":"pause", "unpause":"resume", "black-add":"ban", "black-del":"unban",
                       "black-clear":"clear", "white-set":"allow", "white-del":"unallow"}[operation]
             with HELPER["locked"]():
-                if HELPER["identity_at"](int(p), allow_unmanaged=True) != expected:
+                if HELPER["identity_at"](int(p), allow_unmanaged=True) != env.get("HY2_PEER", expected):
                     raise api.Failure("端口实例已变化")
                 family = "pause" if operation in ("pause", "unpause") else operation.split("-")[0]
                 if HELPER["snapshot"](p, family)[0]:
@@ -509,6 +517,7 @@ def node_policy(api, node, *arguments, remove=False, landing=None, env=None):
             if HELPER["identity_at"](int(p), allow_unmanaged=True) != "-":
                 raise api.Failure("其他服务同时占用此端口")
             old = HELPER["read_policies"]().get(p)
+            added = None
             if independent:
                 if old is not None and HELPER["policy_owner"](old) != "-":
                     raise api.Failure("不是独立限速")
@@ -520,11 +529,19 @@ def node_policy(api, node, *arguments, remove=False, landing=None, env=None):
                         raise ValueError("本节点没有登记的限速策略。")
                     owner = secrets.token_hex(16)
                     data = node["path"].read_bytes()
-                    api.atomic(node["path"], data.rstrip(b"\n") + f"\nPORTBW_OWNER={owner}\n".encode())
+                    added = data.rstrip(b"\n") + f"\nPORTBW_OWNER={owner}\n".encode()
+                    api.atomic(node["path"], added)
                     node["meta"]["PORTBW_OWNER"] = owner
                 options["JIESHU_RULE_OWNER"] = owner
             options.setdefault("JIESHU_EXPECT_POLICY", json.dumps(old))
-            api.run("portbw", *arguments, env=options)
+            try:
+                api.run("portbw", *arguments, env=options)
+            except (api.Failure, OSError, subprocess.SubprocessError):
+                # A committed policy must never lose its cleanup token.
+                if added and p not in HELPER["read_policies"]() and node["path"].read_bytes() == added:
+                    api.atomic(node["path"], data)
+                    node["meta"].pop("PORTBW_OWNER")
+                raise
         api.run("logger", "-t", "hy2-portbw", f"port={p} action={arguments[:2] or ('delete',)}",
                 check=False)
 
@@ -744,6 +761,8 @@ def batch_limit_action(api, action):
     conflicts = [n["port"] for n in targets if n["port"] in before and HELPER["policy_owner"](before[n["port"]])
                  != (n["meta"].get("PORTBW_OWNER") if n["kind"] == "hy2" else n.get("instance"))]
     print(f"节点专属 {len(ports)} 个，独立或异常策略拒绝覆盖 {len(conflicts)} 个：" + "、".join(conflicts))
+    if conflicts:
+        raise api.Failure("该批次存在限速归属冲突，未应用。")
     options = auto_limit_options(api, after="60s")
     if options is None or not confirm("为以下端口设置自动限速并重设其限速状态？"
                                           + "、".join(map(str, sorted(ports)))):

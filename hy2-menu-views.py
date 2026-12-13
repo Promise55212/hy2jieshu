@@ -426,8 +426,11 @@ def guard_label(data, raw, p, kind, address=None):
     if address:
         key += ":" + address
     try:
-        owner = data.get("owners", {}).get(key, "-")
-        if owner != "-" and (not isinstance(owner, str) or not re.fullmatch("[a-f0-9]{32}", owner)):
+        owners = data.get("owners", {})
+        if not isinstance(owners, dict):
+            return "归属异常"
+        owner = owners.get(key, "-")
+        if key in owners and (not isinstance(owner, str) or not re.fullmatch("[a-f0-9]{32}", owner)):
             return "归属异常"
         note = "" if owner == "-" else f" jieshu-node:{owner}"
         expected = {"hy2-guard-" + key + suffix + note for suffix in ((":4", ":6") if kind == "allow" else ("",))}
@@ -690,7 +693,7 @@ def hy2_firewall_rows(api, action):
     if action == "black-list":
         live = {(m[1], m[2]) for mark in marks if (m := re.fullmatch(r"hy2-guard-ban:(\d+):(.+)", mark))}
         saved = {(p, address) for p, addresses in data["bans"].items() for address in addresses}
-        return [(p, "UDP", address, "整个网段" if "/" in address else "单独IP",
+        return [(p, "UDP", address, "单独IP" if address.endswith("/128" if ":" in address else "/32") else "整个网段",
                  "已封禁" if (p, address) in live else "未生效",
                  "已启用" if (p, address) in saved and boot else "未启用", guard_label(data, raw_marks, p, "ban", address))
                 for p, address in sorted(live | saved)]

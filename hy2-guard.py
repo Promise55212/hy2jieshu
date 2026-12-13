@@ -64,6 +64,9 @@ def canonical(data):
     allowed = data.get("allowed", {})
     if not isinstance(paused, list) or not isinstance(bans, dict) or not isinstance(allowed, dict):
         raise GuardError("防火墙元数据字段异常")
+    if any(not isinstance(rows, list) or not rows or any(not isinstance(a, str) for a in rows)
+           for rows in allowed.values()):
+        raise GuardError("白名单字段异常")
     pset = set()
     for p in paused:
         if not isinstance(p, int) or isinstance(p, bool):
@@ -224,10 +227,11 @@ def save(data):
 def get_meta(path, key):
     if not path.is_file():
         return ""
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith(key + "="):
-            return line.split("=", 1)[1]
-    return ""
+    values = [line.split("=", 1)[1] for line in path.read_text(encoding="utf-8").splitlines()
+              if line.startswith(key + "=")]
+    if len(values) > 1:
+        raise GuardError("节点字段重复")
+    return values[0] if values else ""
 
 
 def require_hy2_port(port):
@@ -303,14 +307,25 @@ def lock():
 
 def status():
     obj = load()
+    verify_live(obj)
+
+    def label(key):
+        owner = obj.get("owners", {}).get(key)
+        if not owner:
+            return "[独立端口]"
+        try:
+            return "[节点专属]" if instance(key.split(":")[1]) == owner else "[已失配]"
+        except GuardError:
+            return "[无法确认]"
+
     print("=== HY2 managed manual firewall ===")
-    print("PAUSED:", ", ".join(map(str, obj["paused"])) or "-")
+    print("PAUSED:", ", ".join((str(p) + label(f"pause:{p}") for p in obj["paused"])) or "-")
     for p, addresses in obj["bans"].items():
-        print(f"BAN {p}:", ", ".join(addresses) or "-")
+        print(f"BAN {p}:", ", ".join(a + label(f"ban:{p}:{a}") for a in addresses) or "-")
     if not obj["bans"]:
         print("BANS: -")
     for p, addresses in obj.get("allowed", {}).items():
-        print(f"ALLOW {p}:", ", ".join(addresses))
+        print(f"ALLOW {p}", label(f"allow:{p}"), ", ".join(addresses))
 
 
 def audit():
@@ -328,6 +343,8 @@ def install():
     os.chmod(ROOT, 0o700)
     if table_exists() and not STATE.exists():
         raise GuardError("已存在同名 nft 表但无管理记录，拒绝接管")
+    if table_exists():
+        verify_live(load())
     src = Path(__file__).resolve()
     DEST.parent.mkdir(parents=True, exist_ok=True)
     if src != DEST:
@@ -345,9 +362,17 @@ def install():
     os.chmod(UNIT, 0o644)
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "hy2-manual-guard.service"])
-    apply(load())
+    with lock():
+        restore()
     run(["systemctl", "start", "hy2-manual-guard.service"])
     print("GUARD INSTALL OK; no HY2/WG services restarted")
+
+
+def restore():
+    state = load()
+    if table_exists():
+        verify_live(state)
+    apply(state)
 
 
 def cli():
@@ -359,6 +384,9 @@ def cli():
         p = choices.add_parser(command)
         if command in ("pause", "resume", "clear", "forget", "unallow"):
             p.add_argument("port")
+        if command == "forget":
+            # Older binaries reject this flag instead of wiping the entire port.
+            p.add_argument("--owned-only", action="store_true")
     for command in ("ban", "unban"):
         p = choices.add_parser(command)
         p.add_argument("port")
@@ -379,7 +407,7 @@ def cli():
         return
     with lock():
         if args.command == "restore":
-            apply(load())
+            restore()
             print("GUARD RESTORE OK")
             return
         port = port_number(args.port)
