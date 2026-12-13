@@ -272,7 +272,9 @@ def prepare_exit(listen):
     state = WGS / "wg-exit.jieshu/state.json"
     shared = BIN / "jieshu-wg"
     intent = read(NAT_INTENT)
+    trusted = pins["EXIT_COORDINATOR_SHAS"]
     if intent or not state.is_file():
+        trusted = (pins["COORDINATOR_SHA"],)
         expected = {"ref": REF, "listen": listen}
         if intent and intent != expected:
             raise Failure("NAT 首次初始化尚未完成，请原样重试最初的第 1 条命令。")
@@ -291,7 +293,7 @@ def prepare_exit(listen):
             shutil.copyfile(SOURCE / "wg-reconcile.py", source / "wg-reconcile.py")
             run("bash", installer, "init", env={"WG_LISTEN_PORT": str(listen or ""),
                                                "JIESHU_WG_REF": pins["NAT_REF"]}, timeout=240)
-    if not state.is_file() or not shared.is_file() or digest(shared) != pins["COORDINATOR_SHA"]:
+    if not state.is_file() or not shared.is_file() or digest(shared) not in trusted:
         raise Failure("未找到完整的受管 NAT 出口，或 WireGuard 协调器 SHA256 不匹配。")
     NAT_INTENT.unlink(missing_ok=True)
 

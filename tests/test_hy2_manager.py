@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 import importlib.util
 from io import StringIO
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -106,10 +107,27 @@ class DeploymentTest(unittest.TestCase):
         state.parent.mkdir(parents=True)
         state.write_text("{}", encoding="utf-8")
         shared = manager.BIN / "jieshu-wg"
-        shared.write_text("existing", encoding="utf-8")
-        with patch.object(manager.runpy, "run_path", return_value={"COORDINATOR_SHA": manager.digest(shared)}), \
-                patch.object(manager, "run") as invoke:
-            manager.prepare_exit(51821)
+        bundled = SOURCE.with_name("wg-reconcile.py").read_bytes()
+        upstream = bundled.replace(b"Promise55212/jieshu", b"liucong552-art/jieshu")
+        self.assertNotEqual(bundled, upstream)
+        pins = manager.runpy.run_path(str(SOURCE.with_name("hy2-wg.py")))
+        check = pins["existing_exit_check"]().replace(str(pins["SHARED"]), str(shared))
+        with patch.object(manager, "run") as invoke:
+            for data in (bundled, upstream):
+                shared.write_bytes(data)
+                manager.prepare_exit(51821)
+                subprocess.run(["bash", "-eu", "-c", check], check=True)
+                self.assertEqual(shared.read_bytes(), data)
+                self.assertEqual(state.read_bytes(), b"{}")
+            shared.write_bytes(upstream + b"\n")
+            with self.assertRaisesRegex(manager.Failure, "SHA256"):
+                manager.prepare_exit(51821)
+            self.assertNotEqual(subprocess.run(["bash", "-eu", "-c", check]).returncode, 0)
+            state.unlink()
+            state.parent.rmdir()
+            shared.write_bytes(upstream)
+            with self.assertRaisesRegex(manager.Failure, "其他版本"):
+                manager.prepare_exit(51821)
         invoke.assert_not_called()
         self.assertFalse(manager.NAT_INTENT.exists())
 
