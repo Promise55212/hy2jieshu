@@ -13,8 +13,14 @@ HY2_FIELDS = ("TAG", "CREATE_EPOCH", "INSTALL_EPOCH", "PORT", "MAIN_PORT", "PASS
 
 def fields(path):
     try:
-        return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines()
-                    if re.match(r"^[A-Z][A-Z0-9_]*=", line))
+        fields = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if re.match(r"^[A-Z][A-Z0-9_]*=", line):
+                key, value = line.split("=", 1)
+                if key in fields and key in (*HY2_FIELDS, "PORTBW_OWNER"):
+                    raise ValueError("节点身份或归属字段重复")
+                fields[key] = value
+        return fields
     except FileNotFoundError:
         return {}
 
@@ -172,7 +178,8 @@ def guard_state(api):
                         all(isinstance(ip, str) for ip in val) for val in group.values())
                         for group in (bans, allowed))):
             raise ValueError
-        return {"paused": set(map(str, paused)), "bans": bans, "allowed": allowed}
+        return {"paused": set(map(str, paused)), "bans": bans, "allowed": allowed,
+                "owners": data.get("owners", {})}
     except (OSError, ValueError, AttributeError):
         return None
 
