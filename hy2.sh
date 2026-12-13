@@ -1031,14 +1031,19 @@ hy2_drop_owned_portbw() {
   local port="$1" owner="$2" match
   local state="${3:-/var/lib/portbw-tbf/policies.json}"
   local cli="${4:-/usr/local/sbin/portbw}"
-  [[ "$owner" =~ ^[a-f0-9]{32}$ && -e "$state" ]] || return 0
+  [[ -e "$state" ]] || return 0
+  [[ -z "$owner" || "$owner" =~ ^[a-f0-9]{32}$ ]] || return 1
   match="$(python3 -c '
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     state = json.load(stream)
 if state.get("version") != 1:
     sys.exit("未知限速策略版本")
-print(state["ports"].get(sys.argv[2], {}).get("owner") == sys.argv[3])
+rule = state["ports"].get(sys.argv[2], {})
+if not isinstance(rule, dict) or ("owner" in rule and (not isinstance(rule["owner"], str)
+        or not __import__("re").fullmatch("[a-f0-9]{32}", rule["owner"]))):
+    sys.exit("限速策略归属异常")
+print(rule.get("owner") == sys.argv[3])
 ' "$state" "$port" "$owner")" || return 1
   [[ "$match" == True ]] || return 0
   [[ -x "$cli" ]] && "$cli" delete-owned "$port" "$owner"
@@ -3941,8 +3946,7 @@ if [[ "$PORT" =~ ^[0-9]+$ ]]; then
     echo "❌ iplimit:${PORT} 清理失败；保留元数据以便重试" >&2
     exit 1
   fi
-  # Optional independent bans/pauses belong to this node too. Remove them
-  # before dropping metadata, otherwise a recycled port inherits its bans.
+  # Forget only matching instance rules under the guard lock.
   if [[ -f /var/lib/hy2/manual-guard/state.json ]]; then
     if [[ ! -x /usr/local/sbin/hy2-guard ]] \
       || ! /usr/local/sbin/hy2-guard forget "$PORT" >/dev/null; then

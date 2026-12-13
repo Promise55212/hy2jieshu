@@ -172,7 +172,8 @@ def guard_state(api):
                         all(isinstance(ip, str) for ip in val) for val in group.values())
                         for group in (bans, allowed))):
             raise ValueError
-        return {"paused": set(map(str, paused)), "bans": bans, "allowed": allowed}
+        return {"paused": set(map(str, paused)), "bans": bans, "allowed": allowed,
+                "owners": data.get("owners", {})}
     except (OSError, ValueError, AttributeError):
         return None
 

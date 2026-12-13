@@ -1,5 +1,6 @@
 """Chinese views from jieshu bccc7a5d1f624aa93ec957ef7b63476d7be7e119, with HY2 data adapters."""
 import datetime as dt
+from types import SimpleNamespace
 import ipaddress
 import json
 import os
@@ -102,14 +103,17 @@ def abnormal(node):
             or "未加载" in node["firewall"] or node["firewall"] == "无法确认")
 
 
-def limit_policies(api):
+def limit_policies(api, labels=None):
     if not api.installed("portbw"):
         return {}
     raw = output(api, "portbw", "report", "--json")
     try:
         entries = json.loads(raw)
         ports = {}
+        helper = ownership()
         for entry in entries:
+            if labels is not None:
+                labels[str(entry["port"])] = helper["describe"](entry["port"], helper["policy_owner"](entry.get("policy")))
             directions = entry["directions"]
             if set(directions) != {"up", "down"} or any(
                     type(row["target"]) not in (int, float) or not isinstance(row["phase"], str)
@@ -159,10 +163,15 @@ def snapshot(api, *, check_wg=True):
             fields = data.get("concat", ()) if isinstance(data, dict) else ()
             if fields:
                 bans.add(str(fields[-1]))
-    policies = limit_policies(api)
+    helper = ownership()
+    book = inventory(helper)
+    badges = {"节点专属": "[专]", "独立端口": "[独]", "旧版独立": "[旧]", "混合归属": "[混]"}
+    labels = {}
+    policies = limit_policies(api, labels)
     nodes = DATA["hy2_snapshot"](api, now, check_wg)
     protection = DATA["guard_state"](api)
-    marks = DATA["guard_marks"](rules)
+    raw_marks = DATA["guard_marks"](rules)
+    marks = {x.split(" ", 1)[0] for x in raw_marks}
     if SOCKS_CORE.is_file() and api.installed("socks5"):
         socks = runpy.run_path(str(SOCKS_CORE))
         snaps = {name: table_rows(rules or (), name) for name in ("s5m_ip", "s5m_quota")}
@@ -207,8 +216,18 @@ def snapshot(api, *, check_wg=True):
         status = "清理中" if n["deleting"] else "已到期" if n["expires"] and n["expires"] <= now else (
             "无法确认" if ss is None or units is None else "运行中" if unit_status.get(n["unit"]) == "active"
             and p in listeners else "服务或监听异常")
+        if book and (p in book.bans or p in book.bad) and p not in bans:
+            restriction.append("黑名单未加载")
+        mapping = {"封禁":"pause", "黑名单":"black", "白名单":"white"}
+        restriction = [text + badges.get(rule_label(helper, book, p, family), "[!]")
+                       for text in restriction for label, family in mapping.items() if label in text]
+        if p in labels:
+            n["limit_badge"] = badges.get(labels[p], "[!]")
         if n["kind"] == "hy2":
-            restriction.extend(hy2_restrictions(p, protection, marks, rules is not None))
+            for text in hy2_restrictions(p, protection, marks, rules is not None):
+                kind = "pause" if "封禁" in text else "ban" if "黑名单" in text else "allow"
+                label = guard_badge(protection, raw_marks, p, kind) if text != "无法确认" else text
+                restriction.append(text + badges.get(label, "[!]"))
             status = n["status"]
         flags = policies.get(p, {}) if policies is not None else None
         n.update(firewall="、".join(dict.fromkeys(restriction)) or ("无法确认" if rules is None else "无"),
@@ -358,11 +377,139 @@ def protocol_groups(entries, *, merge=True):
             yield protocol, entries[protocol]
 
 
+def ownership():
+    helper = runpy.run_path(str(Path(__file__).with_name("jieshu-portstate.py")))
+    shared = helper["describe"]
+    def describe(port, owner):
+        if owner in ("-", "legacy") or not helper["valid_id"](owner):
+            return shared(port, owner)
+        try:
+            records = native_records(port)
+            if not records:
+                return shared(port, owner)
+            if len(records) != 1:
+                return "归属异常"
+            node, = records
+            token = node["meta"].get("PORTBW_OWNER")
+            if "PORTBW_OWNER" in node["meta"] and not helper["valid_id"](token):
+                return "归属异常"
+            return native_label(node, owner, token)
+        except (OSError, ValueError, KeyError):
+            return "无法确认"
+    helper["describe"] = describe
+    return helper
+
+
+def native_records(port):
+    return [n for n in DATA["hy2_records"](SimpleNamespace(MAIN=DATA["HY2"] / "main/main.env"))
+            if n["port"] == str(port)]
+
+
+def native_label(node, owner, token):
+    if owner == "-":
+        return "独立端口"
+    if not node or owner != token:
+        return "已失配"
+    meta = node["meta"]
+    if not node["instance"]:
+        return "归属异常"
+    if not node["main"] and (meta.get("DELETE_PENDING") == "1" or
+            (DATA["integer"](meta.get("EXPIRE_EPOCH")) or 0) <= time.time()):
+        return "待清理"
+    return "节点专属"
+
+
+def guard_label(data, raw, p, kind, address=None):
+    if data is None or raw is None:
+        return "无法确认"
+    key = f"{kind}:{p}"
+    if address:
+        key += ":" + address
+    try:
+        owner = data.get("owners", {}).get(key, "-")
+        if owner != "-" and (not isinstance(owner, str) or not re.fullmatch("[a-f0-9]{32}", owner)):
+            return "归属异常"
+        note = "" if owner == "-" else f" jieshu-node:{owner}"
+        expected = {"hy2-guard-" + key + suffix + note for suffix in ((":4", ":6") if kind == "allow" else ("",))}
+        live = {m for m in raw if m.split(" ", 1)[0] in {e.split(" ", 1)[0] for e in expected}}
+        saved = (p in data["paused"] if kind == "pause" else p in data["allowed"] if kind == "allow"
+                 else address in data["bans"].get(p, []))
+        if not saved or live != expected:
+            return "归属异常"
+        if owner == "-":
+            return "独立端口"
+        matches = native_records(p)
+        if len(matches) > 1:
+            return "归属异常"
+        node = matches[0] if matches else None
+        return native_label(node, owner, node and node["instance"])
+    except (ValueError, OSError, TypeError, AttributeError):
+        return "无法确认"
+
+
+def guard_badge(data, raw, p, kind):
+    if kind != "ban":
+        return guard_label(data, raw, p, kind)
+    prefix = "hy2-guard-ban:" + p + ":"
+    addresses = set(data["bans"].get(p, [])) | {m.split(" ")[0][len(prefix):] for m in raw if m.startswith(prefix)}
+    labels = {guard_label(data, raw, p, kind, a) for a in addresses}
+    for issue in ("归属异常", "无法确认", "已失配", "待清理"):
+        if issue in labels:
+            return issue
+    return "混合归属" if len(labels) > 1 else next(iter(labels), "无法确认")
+
+
+def inventory(helper):
+    try:
+        return helper["Inventory"]()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def rule_label(helper, book, p, family, address=None):
+    if book is None:
+        return "无法确认"
+    try:
+        rows, _ = book.inspect(p, family)
+        if address:
+            return helper["describe"](p, rows.get(address, "!"))
+        labels = {helper["describe"](p, owner) for owner in rows.values()}
+        for issue in ("归属异常", "无法确认", "已失配", "待清理"):
+            if issue in labels:
+                return issue
+        return "混合归属" if len(labels) > 1 else next(iter(labels), "无法确认")
+    except (OSError, ValueError, KeyError):
+        return "无法确认"
+
+
+def summarize(labels):
+    problems = sorted({p + " " + label for p, label in labels if label in
+                       ("已失配", "待清理", "归属异常", "无法确认")})
+    if problems:
+        print("需核查（含运行与持久化归属冲突）：" + "、".join(problems))
+
+
 def render_firewall(headers, rows, port):
     visible = sorted((row for row in rows if port is None or row[0] == port),
                      key=lambda row: int(row[0]))
+    helper = ownership()
+    book = inventory(helper)
+    family = "black" if "来源地址" in headers else "pause" if "封禁" in headers else "white"
+    if family == "black" and book:
+        try:
+            book.check_black_write()
+        except RuntimeError as error:
+            print(f"需核查：{error}")
+        for p in book.bad:
+            if p.isdigit() and (not port or p == port):
+                visible.append((p, "—", "异常条目", "—", "规则异常", "无法确认"))
+        if "*" in book.bad:
+            print("黑名单存在无法确认端口的异常规则")
     if visible:
-        render_table(headers, visible, right=(0,))
+        labeled = [r if len(r) == len(headers)+1 else (*r, rule_label(helper, book, r[0], family, r[2] if family == "black" else None))
+                   for r in visible]
+        render_table((*headers, "归属"), labeled, right=(0,))
+        summarize((r[0], r[-1]) for r in labeled)
     else:
         print(f"端口 {port} 无此类访问限制。" if port else "当前无此类访问限制。")
 
@@ -529,7 +676,8 @@ def hy2_firewall_rows(api, action):
         if data is None:
             raise ValueError
         rules = json.loads(api.run("nft", "-j", "list", "ruleset", capture=True))["nftables"]
-        marks = DATA["guard_marks"](rules)
+        raw_marks = DATA["guard_marks"](rules)
+        marks = {x.split(" ", 1)[0] for x in raw_marks}
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         raise api.Failure("无法读取 HY2 访问限制状态。") from error
     boot = api.run("systemctl", "is-enabled", "--quiet", "hy2-manual-guard.service",
@@ -538,13 +686,13 @@ def hy2_firewall_rows(api, action):
         live = {mark.rsplit(":", 1)[-1] for mark in marks if re.fullmatch(r"hy2-guard-pause:\d+", mark)}
         return [(p, "UDP", "已封禁" if p in live else "未生效",
                  "已登记" if p in data["paused"] and boot else "未登记",
-                 "完整封禁" if p in live else "规则不完整") for p in live | data["paused"]]
+                 "完整封禁" if p in live else "规则不完整", guard_label(data, raw_marks, p, "pause")) for p in live | data["paused"]]
     if action == "black-list":
         live = {(m[1], m[2]) for mark in marks if (m := re.fullmatch(r"hy2-guard-ban:(\d+):(.+)", mark))}
         saved = {(p, address) for p, addresses in data["bans"].items() for address in addresses}
         return [(p, "UDP", address, "整个网段" if "/" in address else "单独IP",
                  "已封禁" if (p, address) in live else "未生效",
-                 "已启用" if (p, address) in saved and boot else "未启用")
+                 "已启用" if (p, address) in saved and boot else "未启用", guard_label(data, raw_marks, p, "ban", address))
                 for p, address in sorted(live | saved)]
     live = {(m[1], m[2]) for mark in marks if (m := re.fullmatch(r"hy2-guard-allow:(\d+):([46])", mark))}
     rows = []
@@ -558,7 +706,7 @@ def hy2_firewall_rows(api, action):
         recovery = "已启用" if boot and p in data["allowed"] else "未启用"
         entries = [normalize_allowlist(str(address) for address in allowed if address.version == family)
                    or ("禁止" if allowed else "—") for family in (4, 6)]
-        rows.append((p, status, recovery, "UDP", *entries))
+        rows.append((p, status, recovery, "UDP", *entries, guard_label(data, raw_marks, p, "allow")))
     return rows
 
 
@@ -675,6 +823,10 @@ def node_detail(node, result):
 
 
 def render(nodes):
+    print("[专] 节点专属  [独] 独立端口  [旧] 旧版独立  [混] 混合归属  [!] 需核查")
+    issues = [n["port"] for n in nodes if "[!]" in n.get("firewall", "") or n.get("limit_badge") == "[!]"]
+    if issues:
+        print("归属待核查端口：" + "、".join(issues))
     rows = []
     wg_notes = []
     now = int(time.time())
@@ -711,7 +863,7 @@ def render(nodes):
         if status == "运行中" and n.get("guard") in ("防护异常", "无法确认"):
             status += "\n" + n["guard"]
         ttl, expires = countdown(n["ttl"]), timestamp(n["expires"]).replace(" ", "\n")
-        speed = rate_cell(n["limit"])
+        speed = rate_cell(n["limit"]) + n.get("limit_badge", "")
         firewall = n["firewall"].replace("、", "\n")
         rows.append((label, n["label"], status, ttl, expires, quota_state, total, used, left,
                      percent, slots, sticky, speed, firewall, wg))
@@ -777,13 +929,18 @@ def render_limit_status(items):
             if view.get("error"):
                 notes.append(f"{entry['port']} {direction}：{view['error']}")
     print("速率单位 Mbps")
+    helper = ownership()
+    labels = {str(item["port"]): helper["describe"](item["port"], helper["policy_owner"](item.get("policy"))) for item in items}
+    rows = [(*row, labels[row[0]]) for row in rows]
+    summarize(labels.items())
     render_table(("端口", "方向", "生效限速", "阶段", "实时速率", "窗口均速", "累计时间", "剩余保护/冷却",
-                  "丢包", "内核"), rows, right=(0, 2, 4, 5, 6, 7, 8))
+                  "丢包", "内核", "归属"), rows, right=(0, 2, 4, 5, 6, 7, 8))
     for note in notes:
         print(note)
 
 
 def render_limit_summary(api, items):
+    helper = ownership()
     listeners = output(api, "ss", "-Hltnu")
     listened = {line.split()[4].rsplit(":", 1)[-1] for line in (listeners or "").splitlines()
                 if len(line.split()) > 4}
@@ -803,10 +960,11 @@ def render_limit_summary(api, items):
         listening = "无法确认" if listeners is None else "是" if p in listened else "否"
         healthy = "正常" if all(d["healthy"] for d in (up, down)) else "异常"
         rows.append((p, "自动" if auto else "静态", current, normal, reduced, phase,
-                     *tuning, listening, healthy))
+                     *tuning, listening, healthy, helper["describe"](p, helper["policy_owner"](policy))))
+    summarize((row[0], row[-1]) for row in rows)
     print("单位 Mbps（上传/下载）")
     render_table(("端口", "模式", "当前", "基础", "降速", "阶段", "阈值", "持续", "保护",
-                  "冷却", "监听", "内核"), rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
+                  "冷却", "监听", "内核", "归属"), rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
 
 
 def limit_view(api, port=None, *, detailed=False, audit=False):

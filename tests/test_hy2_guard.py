@@ -72,6 +72,7 @@ class GuardTest(unittest.TestCase):
         with mock.patch("sys.argv", ["hy2-guard", "resume", "40020"]), \
              mock.patch.object(guard, "require_root"), \
              mock.patch.object(guard, "lock"), \
+             mock.patch.object(guard, "verify_live"), \
              mock.patch.object(guard, "load", return_value=state), \
              mock.patch.object(guard, "update") as update:
             guard.cli()
@@ -81,7 +82,10 @@ class GuardTest(unittest.TestCase):
     def test_forget_atomically_removes_only_deleted_node_state(self):
         state = {"schema": 1, "paused": [40020, 40021], "bans": {
             "40020": ["198.51.100.0/24"], "40021": ["2001:db8::/32"]}}
-        with mock.patch("sys.argv", ["hy2-guard", "forget", "40020"]), \
+        state["owners"] = {"pause:40020":"a"*32, "ban:40020:198.51.100.0/24":"a"*32}
+        with mock.patch.object(guard, "verify_live"), \
+             mock.patch.object(guard, "instance", return_value="a"*32), \
+             mock.patch("sys.argv", ["hy2-guard", "forget", "40020"]), \
              mock.patch.object(guard, "require_root"), \
              mock.patch.object(guard, "lock"), \
              mock.patch.object(guard, "load", return_value=state), \

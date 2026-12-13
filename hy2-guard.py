@@ -6,6 +6,7 @@ All nft updates use a single atomic batch, with separate owned chains.
 """
 import argparse
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -75,10 +76,114 @@ def canonical(data):
             raise GuardError("黑名单字段异常")
         found[str(p)] = sorted({network(a) for a in addresses},
                                key=lambda x: (ipaddress.ip_network(x).version, x))
-    return {"schema": 1, "paused": sorted(pset),
+    result = {"schema": 1, "paused": sorted(pset),
             "bans": dict(sorted(found.items(), key=lambda kv: int(kv[0]))),
             "allowed": {str(port_number(port)): sorted({network(value) for value in addresses})
                         for port, addresses in allowed.items() if addresses}}
+
+
+    owners = data.get("owners", {})
+    if not isinstance(owners, dict) or not owners.keys() <= rule_keys(result) or any(
+            not isinstance(v, str) or not re.fullmatch("[0-9a-f]{32}", v) for v in owners.values()):
+        raise GuardError("防火墙归属标记异常")
+    if owners:
+        result["owners"] = dict(owners)
+    return result
+
+
+def rule_keys(state):
+    keys = {f"pause:{p}" for p in state["paused"]}
+    keys.update(f"allow:{p}" for p in state.get("allowed", {}))
+    keys.update(f"ban:{p}:{addr}" for p, rows in state["bans"].items() for addr in rows)
+    return keys
+
+
+def version(state):
+    return hashlib.sha256(json.dumps(canonical(state), sort_keys=True).encode()).hexdigest()
+
+
+def instance(port):
+    matches = []
+    for path in (MAIN_META, *TEMP_STATE.glob("hy2-temp-*.env")):
+        if get_meta(path, "MAIN_PORT" if path == MAIN_META else "PORT") != str(port):
+            continue
+        fields = ("TAG", "CREATE_EPOCH", "INSTALL_EPOCH", "PORT", "MAIN_PORT", "PASSWORD", "MAIN_PASSWORD")
+        values = [get_meta(path, key) for key in fields]
+        if path != MAIN_META and (values[0] != path.stem or not values[1].isdigit() or not values[5]):
+            raise GuardError("节点实例字段异常")
+        matches.append(hashlib.sha256("\0".join(values).encode()).hexdigest()[:32])
+    if len(matches) != 1:
+        raise GuardError("无法唯一确认 HY2 实例")
+    return matches[0]
+
+
+def stamped(data, key, suffix=""):
+    token = data.get("owners", {}).get(key)
+    return "hy2-guard-" + key + suffix + (f" jieshu-node:{token}" if token else "")
+
+
+def verify_live(state):
+    output = subprocess.run(["nft", "-j", "list", "table", "inet", TABLE],
+                            text=True, capture_output=True)
+    if output.returncode:
+        raise GuardError("无法读取 HY2 运行规则，禁止覆盖")
+    try:
+        rows = [x["rule"] for x in json.loads(output.stdout)["nftables"] if "rule" in x]
+        actual = []
+        for row in rows:
+            port, = [e["match"]["right"] for e in row["expr"] if
+                     e.get("match", {}).get("left", {}).get("payload") == {"protocol":"udp", "field":"dport"}]
+            actual.append((row["chain"], str(port), row["comment"]))
+        expected = [("pre" if key.startswith("ban:") else "input", key.split(":")[1],
+                     stamped(state, key, suffix)) for key in rule_keys(state)
+                    for suffix in ((":4", ":6") if key.startswith("allow:") else ("",))]
+        if sorted(actual) != sorted(expected):
+            raise GuardError("HY2 运行与持久化归属不一致，禁止覆盖")
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise GuardError("HY2 运行规则结构异常") from error
+
+
+def mutate(state, port, command, addresses, owner):
+    p = str(port)
+    owners = state.setdefault("owners", {})
+    allowed = state.setdefault("allowed", {})
+    bans = state["bans"]
+    keys = {key for key in rule_keys(state) if key.split(":")[1] == p}
+    if command == "forget":
+        selected = {key for key in keys if owners.get(key) == owner}
+    elif command == "clear":
+        selected = {key for key in keys if key.startswith("ban:")}
+    elif command in ("ban", "unban"):
+        selected = {f"ban:{p}:{network(a)}" for a in addresses}
+    else:
+        selected = {("pause:" if command in ("pause", "resume") else "allow:") + p}
+    if command == "ban" and selected & keys:
+        raise GuardError("黑名单已存在，请核对原归属")
+    if any(owners.get(k, "-") != owner for k in selected & keys):
+        raise GuardError("规则归属不同，禁止跨归属操作")
+    if command in ("resume", "unban", "unallow") and selected - keys:
+        raise GuardError("目标规则不存在")
+    for key in selected:
+        if command in ("pause", "allow", "ban"):
+            if owner != "-":
+                owners[key] = owner
+            if command == "pause":
+                state["paused"].append(port)
+            elif command == "allow":
+                allowed[p] = [network(a) for a in addresses]
+            else:
+                bans.setdefault(p, []).append(key.split(":", 2)[2])
+        else:
+            owners.pop(key, None)
+            if key.startswith("pause:"):
+                state["paused"].remove(port)
+            elif key.startswith("allow:"):
+                allowed.pop(p)
+            else:
+                bans[p].remove(key.split(":", 2)[2])
+                if not bans[p]:
+                    del bans[p]
+    return canonical(state)
 
 
 def empty_state():
@@ -153,17 +258,17 @@ def nft_commands(data, exists):
                  f"add chain inet {TABLE} input {{ type filter hook input priority -20; policy accept; }}",
                  f"add chain inet {TABLE} pre {{ type filter hook prerouting priority -150; policy accept; }}"]
     for port in data["paused"]:
-        cmds.append(f'add rule inet {TABLE} input iifname != "lo" udp dport {port} counter drop comment "hy2-guard-pause:{port}"')
+        cmds.append(f'add rule inet {TABLE} input iifname != "lo" udp dport {port} counter drop comment "{stamped(data, f"pause:{port}")}"')
     for p, addresses in data["bans"].items():
         for cidr in addresses:
             typ = "ip6" if ipaddress.ip_network(cidr).version == 6 else "ip"
-            cmds.append(f'add rule inet {TABLE} pre {typ} saddr {cidr} udp dport {p} counter drop comment "hy2-guard-ban:{p}:{cidr}"')
+            cmds.append(f'add rule inet {TABLE} pre {typ} saddr {cidr} udp dport {p} counter drop comment "{stamped(data, f"ban:{p}:{cidr}")}"')
     for port, addresses in data["allowed"].items():
         for family, selector in ((4, "ip"), (6, "ip6")):
             allowed = [addr for addr in addresses if ipaddress.ip_network(addr).version == family]
             source = f'{selector} saddr != {{ {", ".join(allowed)} }} ' if allowed else ""
             cmds.append(f'add rule inet {TABLE} input meta nfproto ipv{family} '
-                        f'{source}udp dport {port} counter drop comment "hy2-guard-allow:{port}:{family}"')
+                        f'{source}udp dport {port} counter drop comment "{stamped(data, f"allow:{port}", f":{family}")}"')
     return "\n".join(cmds) + "\n"
 
 
@@ -210,20 +315,7 @@ def status():
 
 def audit():
     obj = load()
-    p = subprocess.run(["nft", "-a", "list", "table", "inet", TABLE],
-                       text=True, capture_output=True)
-    if p.returncode:
-        raise GuardError("独立防火墙表不存在；运行 hy2-guard restore")
-    for port in obj["paused"]:
-        if f'comment "hy2-guard-pause:{port}"' not in p.stdout:
-            raise GuardError(f"暂停规则丢失：{port}")
-    for port, addresses in obj["bans"].items():
-        for addr in addresses:
-            if f'comment "hy2-guard-ban:{port}:{addr}"' not in p.stdout:
-                raise GuardError(f"黑名单规则丢失：{port} {addr}")
-    for port in obj.get("allowed", {}):
-        if any(f'comment "hy2-guard-allow:{port}:{family}"' not in p.stdout for family in (4, 6)):
-            raise GuardError(f"白名单规则丢失：{port}")
+    verify_live(obj)
     print(f"GUARD AUDIT OK: {len(obj['paused'])} paused, "
           f"{sum(map(len, obj['bans'].values()))} bans")
 
@@ -270,7 +362,7 @@ def cli():
     for command in ("ban", "unban"):
         p = choices.add_parser(command)
         p.add_argument("port")
-        p.add_argument("network")
+        p.add_argument("network", nargs="+")
     allow = choices.add_parser("allow")
     allow.add_argument("port")
     allow.add_argument("networks", nargs="+")
@@ -294,34 +386,20 @@ def cli():
         if args.command in ("pause", "ban", "allow"):
             require_hy2_port(port)
         state = load()
-        allowed = state.setdefault("allowed", {})
-        if args.command == "pause":
-            state["paused"].append(port)
-        elif args.command == "resume":
-            state["paused"] = [p for p in state["paused"] if p != port]
-        elif args.command == "clear":
-            state["bans"].pop(str(port), None)
-        elif args.command == "forget":
-            # Node deletion must not leave a ban/pause on a recycled UDP
-            # port. Unlike pause/ban, removing stale state needs no owner.
-            state["paused"] = [p for p in state["paused"] if p != port]
-            state["bans"].pop(str(port), None)
-            allowed.pop(str(port), None)
-        elif args.command == "allow":
-            allowed[str(port)] = [network(value) for value in args.networks]
-        elif args.command == "unallow":
-            allowed.pop(str(port), None)
-        elif args.command in ("ban", "unban"):
-            address = network(args.network)
-            state["bans"].setdefault(str(port), [])
-            if args.command == "ban":
-                state["bans"][str(port)].append(address)
-            else:
-                state["bans"][str(port)] = [
-                    a for a in state["bans"][str(port)] if a != address]
-                if not state["bans"][str(port)]:
-                    del state["bans"][str(port)]
-        update(state)
+        expected = os.environ.get("HY2_GUARD_VERSION")
+        if expected is not None and version(state) != expected:
+            raise GuardError("规则已变化，请重新查询")
+        verify_live(state)
+        owner = os.environ.get("HY2_GUARD_OWNER", "-")
+        if args.command == "forget":
+            owner = instance(port)
+        elif owner != "-" and instance(port) != owner:
+            raise GuardError("HY2 节点已变化")
+        addresses = getattr(args, "network", None) or getattr(args, "networks", [])
+        before = version(state)
+        fresh = mutate(state, port, args.command, addresses, owner)
+        if version(fresh) != before:
+            update(fresh)
         print(f"GUARD {args.command.upper()} OK: {port}")
 
 

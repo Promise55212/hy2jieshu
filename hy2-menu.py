@@ -57,7 +57,7 @@ def submenu(api, title, rows, handle):
         try:
             if handle(action) is False:
                 return
-        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError, HELPER["PortError"], GUARD["GuardError"]) as error:
             print(f"未完成：{error}")
 
 
@@ -200,7 +200,7 @@ def create_node(api):
         try:
             if create_selected_node(api, path, templates, selected) is False:
                 return
-        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError, HELPER["PortError"], GUARD["GuardError"]) as error:
             print(f"未完成：{error}")
 
 
@@ -342,7 +342,155 @@ def renew(api, node, seconds):
     print("续期完成，原配额周期、连接地址和凭据继续有效。")
 
 
-def node_policy(api, node, *arguments, remove=False, landing=None):
+HELPER = runpy.run_path(str(SOURCE / "jieshu-portstate.py"))
+GUARD = runpy.run_path(str(SOURCE / "hy2-guard.py"))
+
+
+def scope(api, p, family, target, selected, *, addresses=(), creating=False, remove=False, batch=False):
+    native = bool(target and target["kind"] == "hy2")
+    token = (target["instance"] if target else None)
+    if target and not HELPER["valid_id"](token):
+        raise api.Failure("无法核对节点身份")
+    if native and family == "limit":
+        token = target["meta"].get("PORTBW_OWNER")
+        if "PORTBW_OWNER" in target["meta"] and not HELPER["valid_id"](token):
+            raise api.Failure("PORTBW_OWNER 归属异常")
+    try:
+        rows, data, version = HELPER["snapshot"](p, family)
+        if family != "limit":
+            state = GUARD["load"]()
+            key = {"white":"allow", "pause":"pause", "black":"ban"}[family] + ":" + p
+            native_rows = {k[len(key)+1:] or "*": state.get("owners", {}).get(k, "-")
+                           for k in GUARD["rule_keys"](state) if k == key or k.startswith(key + ":")}
+            if native_rows and rows:
+                raise api.Failure("同端口同时存在 HY2 与通用规则，保留待核查")
+            if native_rows or (native and not rows):
+                family = "guard"
+                rows, version = native_rows, GUARD["version"](state)
+    except (RuntimeError, KeyError, TypeError, GUARD["GuardError"], subprocess.SubprocessError) as exc:
+        raise api.Failure(f"端口 {p} 无法核对规则：{exc}") from exc
+    if "!" in rows.values():
+        raise api.Failure("运行与持久化归属不一致或标记异常")
+    if addresses:
+        requested = set(addresses if family == "guard" else (a.removesuffix("/32") for a in addresses))
+        rows = {a:v for a,v in rows.items() if a in requested}
+        if creating and rows:
+            raise api.Failure("指定黑名单已存在，禁止重复添加")
+        if remove and set(rows) != requested:
+            raise api.Failure("部分地址未登记")
+    if remove and not rows:
+        raise api.Failure("没有可解除的规则")
+    owners = {"-" if v == "legacy" else v for v in rows.values()}
+    if len(owners) > 1:
+        raise api.Failure("黑名单混合归属，请按归属分组移出")
+    if family == "guard" and not native and owners != {"-"}:
+        raise api.Failure("原 HY2 实例已失配")
+    if owners and owners != {"-"} and owners != {token}:
+        raise api.Failure("归属已失配，拒绝接管")
+    bound = owners != {"-"} if owners else bool(target)
+    if selected and target and not target["main"] and not bound:
+        raise api.Failure("已有独立端口规则，请从主菜单处理")
+    if family == "black" and native and creating and not owners:
+        raise api.Failure("此端口已有通用黑名单，请先核对归属")
+    if not owners and target and not target["main"] and not selected:
+        answer = field(f"端口 {p} · {target['label']}  1. 节点专属（随节点清理）  2. 独立端口（长期保留）  0. 返回", "1")
+        if answer not in ("1", "2"):
+            raise api.Failure("已取消")
+        bound = answer == "1"
+    if not batch:
+        print(f"端口 {p} · " + ("节点专属" if bound else "独立端口") +
+              (f" · {len(rows)} 条" if rows else " · 新建"))
+    if family == "guard":
+        return {"HY2_GUARD_OWNER": token if bound else "-", "HY2_GUARD_VERSION":version}, state
+    if native and family == "limit":
+        return {"JIESHU_EXPECT_POLICY":json.dumps(data), "HY2_SCOPE":"node" if bound else "port"}, data
+    return {"JIESHU_FAMILY":family,"JIESHU_TARGET":token if bound else "-", "JIESHU_VERSION":version}, data
+
+
+def recheck(api, p, target):
+    if target and target["kind"] == "hy2":
+        current = DATA["check_hy2_identity"](api, target)
+        if not target["main"] and (current.get("DELETE_PENDING") == "1" or
+                (DATA["integer"](current.get("EXPIRE_EPOCH")) or 0) <= int(time.time())):
+            raise api.Failure("节点已到期或待清理")
+        return current
+    if any(n["port"] == p for n in DATA["hy2_records"](api)):
+        raise api.Failure("端口已分配给 HY2 节点，请重新查询")
+
+
+def dispatch(api, p, target, env, operation, addresses=()):
+    with node_lock():
+        recheck(api, p, target)
+        socks = target and target["kind"] == "socks5"
+        expected = target["instance"] if socks else "-"
+        if "HY2_GUARD_OWNER" in env:
+            if not api.installed("guard") or Path("/usr/local/sbin/hy2-guard").read_bytes() != (SOURCE / "hy2-guard.py").read_bytes():
+                raise api.Failure("请先安装或升级 HY2 访问限制组件")
+            action = {"pause":"pause", "unpause":"resume", "black-add":"ban", "black-del":"unban",
+                      "black-clear":"clear", "white-set":"allow", "white-del":"unallow"}[operation]
+            with HELPER["locked"]():
+                if HELPER["identity_at"](int(p), allow_unmanaged=True) != expected:
+                    raise api.Failure("端口实例已变化")
+                family = "pause" if operation in ("pause", "unpause") else operation.split("-")[0]
+                if HELPER["snapshot"](p, family)[0]:
+                    raise api.Failure("通用规则已变化，请重新核查")
+                api.run("hy2-guard", action, p, *addresses, env=env)
+        else:
+            helper = (sys.executable, "-I", SOURCE / "jieshu-portstate.py")
+            if env["JIESHU_TARGET"] != "-" and operation == "pause":
+                api.run(*helper, "pause", p, expected, env=env)
+            else:
+                api.run(*helper, "manage", p, expected, "bash", SOURCE / FIREWALL_SCRIPT, operation, env=env)
+
+
+def check_tbf(api):
+    installed = Path("/usr/local/sbin/portbw").resolve()
+    if installed == Path("/usr/local/lib/portbw/portbw.py"):
+        raise api.Failure("旧版常驻 portbw 请使用独立命令管理")
+    if (installed == Path("/usr/local/lib/portbw-tbf/portbw.py")
+            and installed.read_bytes() != (SOURCE / "portbw.py").read_bytes()):
+        raise api.Failure("当前 TBF 版本与菜单不一致，请先完成安全升级")
+
+
+def apply_limit(api, p, target, args, env):
+    if target and target["kind"] == "hy2":
+        owned_command(api, target, *args, env=env)
+    else:
+        check_tbf(api)
+        with node_lock():
+            recheck(api, p, target)
+            api.run(sys.executable, "-I", SOURCE / "jieshu-portstate.py", "manage", p,
+                    target["instance"] if target else "-", *args, env=env)
+
+
+def clear_group(api, ports, family):
+    plans = {}
+    for p in sorted(set(ports), key=int):
+        target, _ = access_target(api, p)
+        env, data = scope(api, p, family, target, False, remove=True, batch=True)
+        plans[p] = (target, env, data)
+    if not plans:
+        return
+    independent = [p for p, (_, env, _) in plans.items() if env.get("HY2_SCOPE") == "port" or
+                   env.get("JIESHU_TARGET", env.get("HY2_GUARD_OWNER")) == "-"]
+    print(f"节点专属 {len(plans)-len(independent)}，独立端口 {len(independent)}：" + "、".join(independent))
+    if field("解除以下端口 " + "、".join(plans) + "，输入 全部 确认") != "全部":
+        return
+    previous = None
+    for p, (target, env, data) in plans.items():
+        if family == "limit":
+            apply_limit(api, p, target, ("portbw", "del", p), env)
+        else:
+            if "HY2_GUARD_VERSION" in env:
+                if previous is None:
+                    previous = data
+                env["HY2_GUARD_VERSION"] = GUARD["version"](previous)
+                previous = GUARD["mutate"](previous, int(p), "unallow", [], env["HY2_GUARD_OWNER"])
+            dispatch(api, p, target, dict(env, PORT=p, P=p), "white-del")
+        print(f"已解除端口 {p}")
+
+
+def node_policy(api, node, *arguments, remove=False, landing=None, env=None):
     p = node["port"]
     with node_lock():
         current = DATA["check_hy2_identity"](api, node)
@@ -351,19 +499,32 @@ def node_policy(api, node, *arguments, remove=False, landing=None):
         if not node["main"] and (DATA["integer"](current.get("EXPIRE_EPOCH")) or 0) <= int(time.time()):
             raise api.Failure("节点已到期，请等待自动清理。")
         owner = current.get("PORTBW_OWNER")
-        if remove:
-            args = ("delete-owned", p, owner) if owner else ()
-            if not args:
-                raise ValueError("本节点没有登记的限速策略。")
-            api.run("portbw", *args)
-        else:
-            if not owner:
-                if arguments[:2] == ("auto", "off"):
-                    raise ValueError("本节点没有登记的限速策略。")
-                owner = secrets.token_hex(16)
-                data = node["path"].read_bytes()
-                api.atomic(node["path"], data.rstrip(b"\n") + f"\nPORTBW_OWNER={owner}\n".encode())
-            api.run("portbw", *arguments, env={"JIESHU_RULE_OWNER": owner})
+        if "PORTBW_OWNER" in current and not HELPER["valid_id"](owner):
+            raise api.Failure("PORTBW_OWNER 标记异常")
+        if owner != node["meta"].get("PORTBW_OWNER") or current.get("DELETE_PENDING") == "1":
+            raise api.Failure("限速归属已变化或节点待清理")
+        options = dict(env or {})
+        independent = options.pop("HY2_SCOPE", "node") == "port"
+        with HELPER["locked"]():
+            if HELPER["identity_at"](int(p), allow_unmanaged=True) != "-":
+                raise api.Failure("其他服务同时占用此端口")
+            old = HELPER["read_policies"]().get(p)
+            if independent:
+                if old is not None and HELPER["policy_owner"](old) != "-":
+                    raise api.Failure("不是独立限速")
+            else:
+                if old is not None and HELPER["policy_owner"](old) != owner:
+                    raise api.Failure("已有独立限速或归属失配")
+                if not owner:
+                    if remove or arguments[:2] == ("auto", "off"):
+                        raise ValueError("本节点没有登记的限速策略。")
+                    owner = secrets.token_hex(16)
+                    data = node["path"].read_bytes()
+                    api.atomic(node["path"], data.rstrip(b"\n") + f"\nPORTBW_OWNER={owner}\n".encode())
+                    node["meta"]["PORTBW_OWNER"] = owner
+                options["JIESHU_RULE_OWNER"] = owner
+            options.setdefault("JIESHU_EXPECT_POLICY", json.dumps(old))
+            api.run("portbw", *arguments, env=options)
         api.run("logger", "-t", "hy2-portbw", f"port={p} action={arguments[:2] or ('delete',)}",
                 check=False)
 
@@ -372,25 +533,28 @@ POLICY = "/usr/local/lib/jieshu-portstate.py"
 
 
 def access_target(api, port, node=None):
-    if node is not None:
-        return node, True
     matches = [n for _, n in node_rows(api) if n["port"] == port]
     if len(matches) > 1:
-        return choose("此端口匹配多个节点，请核对本机和公网端口",
-                      [(f"{n['label']} · {n['id']} · {port}", n) for n in matches]), True
+        raise api.Failure("本机端口存在多个节点，无法安全确认归属")
+    if node is not None:
+        if not matches or matches[0]["instance"] != node["instance"]:
+            raise api.Failure("节点实例已变化")
+        return matches[0], True
     return (matches[0], True) if matches else (None, False)
 
 
 def owned_command(api, node, *args, env=None, landing=None):
-    if args[0] == "portbw" and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py"):
-        raise api.Failure("旧版常驻 portbw 只支持独立端口策略，请使用其独立命令管理。")
+    if args[0] == "portbw":
+        check_tbf(api)
     if node["kind"] == "hy2":
-        node_policy(api, node, *args[1:], remove=args[1] == "del", landing=landing)
+        node_policy(api, node, *args[1:], remove=args[1] == "del", landing=landing, env=env)
     else:
         instance = node.get("instance")
         if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
             raise api.Failure("无法确认所选节点实例。")
-        api.run(POLICY, "manage", node["port"], instance, *args, env=env)
+        with node_lock():
+            recheck(api, node["port"], node)
+            api.run(sys.executable, "-I", SOURCE / "jieshu-portstate.py", "manage", node["port"], instance, *args, env=env)
 
 
 def independent_limit(api, port, *args):
@@ -412,7 +576,7 @@ def firewall(api, selected_port=None, *, node=None):
             rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
         rows.append(("批量解除全部来源白名单", "white-clear"))
     labels = {action: label for label, action in rows}
-    submenu(api, "访问限制", rows,
+    submenu(api, "访问限制" + (" · 节点专属" if node and not node["main"] else ""), rows,
             lambda op: firewall_action(api, op, labels[op], selected_port, node))
 
 
@@ -424,14 +588,7 @@ def clear_whitelists(api):
     udp = DATA["guard_state"](api)
     if udp is None:
         raise api.Failure("无法读取 HY2 白名单配置。")
-    if (socks or udp["allowed"]) and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
-        with node_lock() if udp["allowed"] else nullcontext():
-            if DATA["guard_state"](api) != udp:
-                raise api.Failure("白名单范围已变化，请重新预览或逐端口处理")
-            if socks:
-                api.script(FIREWALL_SCRIPT, "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(socks)})
-            for p in udp["allowed"]:
-                api.run("hy2-guard", "unallow", p)
+    clear_group(api, [*socks, *udp["allowed"]], "white")
 
 
 def firewall_action(api, operation, label, selected_port, node):
@@ -474,37 +631,27 @@ def firewall_action(api, operation, label, selected_port, node):
         ips4, ips6 = [str(ipaddress.IPv4Address(item)) for item in v4], [str(ipaddress.IPv6Address(item)) for item in v6]
         addresses = [*ips4, *ips6]
         env.update(PROTO=proto, IPS4=" ".join(ips4), IPS6=" ".join(ips6))
-    if not confirm(f"{label}，目标本机端口 {p}，继续？"):
-        return
-    if hy2:
-        if not api.installed("guard"):
-            raise api.Failure("请先安装黑白名单与端口封禁组件。")
-        actions = {"pause": "pause", "unpause": "resume", "black-add": "ban", "black-del": "unban",
-                   "black-clear": "clear", "white-set": "allow", "white-del": "unallow"}
-        with node_lock():
-            DATA["check_hy2_identity"](api, target)
-            if operation in ("black-add", "black-del"):
-                for address in addresses:
-                    api.run("hy2-guard", actions[operation], p, address)
-            else:
-                api.run("hy2-guard", actions[operation], p, *addresses)
-    elif target and operation == "pause":
-        api.run(POLICY, "pause", p, target["instance"])
-    elif target:
-        owned_command(api, target, "bash", SOURCE / FIREWALL_SCRIPT, operation, env=env)
-    else:
-        if any(n["port"] == p for _, n in node_rows(api)):
-            raise api.Failure("端口现已分配给节点，请重新选择。")
-        api.script(FIREWALL_SCRIPT, operation, env=env)
+    family = "pause" if operation in ("pause", "unpause") else operation.split("-")[0]
+    plan, _ = scope(api, p, family, target, node is not None, addresses=addresses if family == "black" else (),
+                    creating=operation == "black-add", remove=operation in ("unpause", "black-del", "black-clear", "white-del"))
+    if confirm(f"{label}，目标本机端口 {p}，继续？"):
+        dispatch(api, p, target, dict(env, **plan), operation, addresses)
 
 
-def auto_limit_options(api, *, after="45s"):
+def auto_limit_options(api, *, after="45s", previous=None):
     parameters = (
         ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
         ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（秒填 s，分钟填 m）", after),
         ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
         ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
     )
+    if previous and previous.get("auto"):
+        auto = previous["auto"]
+        values = {d: f"{previous['base'][d]/1e6:.6f}".rstrip("0").rstrip(".") for d in ("up", "down")}
+        values.update({"auto-"+d: f"{auto['limit'][d]/1e6:.6f}".rstrip("0").rstrip(".") for d in ("up", "down")})
+        values.update({key: f"{auto[key]}s" for key in ("after", "hold", "cooldown")})
+        values["trigger"] = f"{auto['trigger_bp']/100:g}"
+        return {key: field(label, values[key]) for key, label, _ in parameters}
     profile = choose("自动限速参数", [("使用默认值", "default"), ("自定义", "custom")])
     if not profile:
         return None
@@ -568,14 +715,13 @@ def batch_limit(api):
             return
         try:
             batch_limit_action(api, action)
-        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError, HELPER["PortError"], GUARD["GuardError"]) as error:
             print(f"未完成：{error}")
 
 
 def batch_limit_action(api, action):
     if action == "clear":
-        if confirm("确定解除本机全部端口限速（包括节点专属限速和独立限速）？"):
-            api.script("portbw-install.sh", "clear")
+        clear_group(api, HELPER["read_policies"](), "limit")
         return
     landing = {"wg": "nat", "hy2": "local"}.get(action)
     nodes = [node for _, node in node_rows(api)]
@@ -594,6 +740,10 @@ def batch_limit_action(api, action):
     if not targets:
         print(f"没有可选的{BATCH_LIMIT_TYPES[action]}。")
         return
+    before = HELPER["read_policies"]()
+    conflicts = [n["port"] for n in targets if n["port"] in before and HELPER["policy_owner"](before[n["port"]])
+                 != (n["meta"].get("PORTBW_OWNER") if n["kind"] == "hy2" else n.get("instance"))]
+    print(f"节点专属 {len(ports)} 个，独立或异常策略拒绝覆盖 {len(conflicts)} 个：" + "、".join(conflicts))
     options = auto_limit_options(api, after="60s")
     if options is None or not confirm("为以下端口设置自动限速并重设其限速状态？"
                                           + "、".join(map(str, sorted(ports)))):
@@ -602,7 +752,8 @@ def batch_limit_action(api, action):
     applied = 0
     for n in targets:
         try:
-            owned_command(api, n, "portbw", "auto", "set", n["port"], *args, landing=landing)
+            owned_command(api, n, "portbw", "auto", "set", n["port"], *args, landing=landing,
+                          env={"JIESHU_EXPECT_POLICY": json.dumps(before.get(n["port"]))})
             applied += 1
         except (api.Failure, OSError, subprocess.SubprocessError) as error:
             print(f"端口 {n['port']} 未更新：{error}")
@@ -616,7 +767,7 @@ def limiter(api, selected_port=None, *, node=None):
                ("启用自动限速", "auto"), ("关闭自动限速", "off"), ("取消此端口限速", "del")]
     if not selected_port:
         actions.extend((("核查全部限速的内核规则", "audit"), ("批量限速", "batch")))
-    submenu(api, "端口限速", actions,
+    submenu(api, "端口限速" + (" · 节点专属" if node and not node["main"] else ""), actions,
             lambda action: limit_action(api, action, selected_port, node))
 
 
@@ -645,13 +796,19 @@ def limit_action(api, action, selected_port, node):
     target, managed = access_target(api, p, node)
     if managed and target is None:
         return
+    env, previous = scope(api, p, "limit", target, node is not None, remove=action in ("off", "del"))
+    if previous and previous.get("auto"):
+        if action == "set" and not confirm("设置静态限速将关闭现有自动模式，继续？"):
+            return
+        if action in ("up", "down"):
+            print("仅修改基础速度，保留自动参数及保护、冷却截止时间。")
     if action in ("set", "auto", "up", "down"):
         if action == "set":
             args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]
         elif action in ("up", "down"):
             args = ["portbw", action, p, decimal(api, "上传 Mbps" if action == "up" else "下载 Mbps")]
         else:
-            options = auto_limit_options(api)
+            options = auto_limit_options(api, previous=previous)
             if options is None:
                 return
             args = ["portbw", "auto", "set", p, *auto_limit_args(options)]
@@ -659,10 +816,7 @@ def limit_action(api, action, selected_port, node):
         args = ["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]
     else:
         return
-    if target:
-        owned_command(api, target, *args)
-    else:
-        independent_limit(api, p, *args)
+    apply_limit(api, p, target, args, env)
 
 
 def find_port(api, value, rows=None):
@@ -685,7 +839,7 @@ def manage_node(api, node):
         try:
             if not node_action(api, node):
                 return
-        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError, HELPER["PortError"], GUARD["GuardError"]) as error:
             print(f"未完成：{error}")
 
 
@@ -1112,5 +1266,5 @@ def menu(api):
                 wg_manage(api, views)
             elif action == "core-tls":
                 core_tls(api)
-        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError, HELPER["PortError"], GUARD["GuardError"]) as error:
             print(f"未完成：{error}")
