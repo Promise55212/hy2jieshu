@@ -3,7 +3,7 @@
 更新时间：2026-11-15（北京时间）
 
 ## 范围与保存
-- 唯一可写仓库：liucong552-art/hy2jieshu；jieshu全程只读。起点0b85ce3，阶段提交0eedd49、432bf40已推main；两次CI run43690417997、43692194673成功。
+- 唯一可写仓库：Promise55212/hy2jieshu；jieshu全程只读。起点0b85ce3，阶段提交0eedd49、432bf40已推main；两次CI run43690417997、43692194673成功。
 - 当前全新Debian13.5/Hysteria2.14.0真实验收见[本轮报告](tests/REAL_MACHINE_ACCEPTANCE_2026-11-15.md)；最新Linux166项测试通过。不得上传真实地址、来源、公私钥、密码、邮箱或原始日志。
 
 ## 已完成

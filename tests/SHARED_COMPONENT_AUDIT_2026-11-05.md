@@ -1,6 +1,6 @@
 # jieshu ↔ ceshi（HY2）通用组件复用审计
 
-**审计日期：2026-11-05** · 仓库：[`jieshu`](https://github.com/liucong552-art/jieshu) 与 [`ceshi`](https://github.com/liucong552-art/ceshi) 的 `main` · 仅静态对比 GitHub 文件和既有验收记录，**不在 VPS 修改任何运行配置**。
+**审计日期：2026-11-05** · 仓库：[`jieshu`](https://github.com/Promise55212/jieshu) 与 [`ceshi`](https://github.com/liucong552-art/ceshi) 的 `main` · 仅静态对比 GitHub 文件和既有验收记录，**不在 VPS 修改任何运行配置**。
 
 ## 结论与验收策略
 

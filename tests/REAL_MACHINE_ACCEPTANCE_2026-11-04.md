@@ -1,6 +1,6 @@
 # HY2 五文件版：Debian 13 真机验收记录（2026-11-04）
 
-> 仓库：[`liucong552-art/ceshi`](https://github.com/liucong552-art/ceshi)；对标项目：[`liucong552-art/jieshu`](https://github.com/liucong552-art/jieshu)。本记录只描述实际进行的 HY2/WG-NAT 测试。**GitHub Actions 静态检查不能替代真实服务器验收。**
+> 仓库：[`liucong552-art/ceshi`](https://github.com/liucong552-art/ceshi)；对标项目：[`Promise55212/jieshu`](https://github.com/Promise55212/jieshu)。本记录只描述实际进行的 HY2/WG-NAT 测试。**GitHub Actions 静态检查不能替代真实服务器验收。**
 >
 > **安全与隐私**：不收录 VPS/NAT 公网 IP、生产域名、节点 `hy2://` 链接、密码、WireGuard 私钥或原始终端日志。
 
@@ -81,7 +81,7 @@ VPS 重启后，NAT 节点在 WG 首次握手尚未就绪时，`hy2_nat_prefligh
 
 本节是在上方首次 HY2/WG 验收**之后**补做的限速验证，不能倒推为首次验收时已经测试。
 
-- `portbw.py` 与 `portbw-install.sh` 均由 [`jieshu`](https://github.com/liucong552-art/jieshu) 原样导入，已合并在 [`ceshi` PR #5](https://github.com/liucong552-art/ceshi/pull/5)；上游程序 SHA256 为 `66a79fd8ff9f4b00c43a62ef3530251cd6934301bfc5412d497b47d94a3f70d1`，安装器的 `EXPECTED_SHA` 与之匹配。
+- `portbw.py` 与 `portbw-install.sh` 均由 [`jieshu`](https://github.com/Promise55212/jieshu) 原样导入，已合并在 [`ceshi` PR #5](https://github.com/liucong552-art/ceshi/pull/5)；上游程序 SHA256 为 `66a79fd8ff9f4b00c43a62ef3530251cd6934301bfc5412d497b47d94a3f70d1`，安装器的 `EXPECTED_SHA` 与之匹配。
 - Debian 13 机器在 `eth0` 上通过安装器 `check`、`install` 和 `verify`；安装器报告 `CHECK PASS`、`INSTALL PASS`、`VERIFY PASS`，`tc` 与 nftables 双层模式正常，常驻监控 Watchdog 就绪。
 - 对 HY2-NAT 临时节点 UDP/40020 执行 `portbw set 40020 10 10`，`portbw report` 显示静态 10/10 Mbps、监听正常、防火墙正常、流控正常；`portbw audit` 显示 `NFT=ok`、`TC=ok`、`STATE=OK`。
 - 同时 `pq_audit.sh` 显示 500 MiB 原有配额保持正常；操作人员通过 Windows v2rayN 报告**静态限速测速通过**（未提供可供校对的客户端精确测速数值，故不写入推测值）。
@@ -337,7 +337,7 @@ READ_ONLY=YES
 
 ## 2026-11-05 NAT 共用兼容性复核：不必为 HY2 重装已验收的 jieshu NAT
 
-操作者确认独立 NAT 出口机已安装 `liucong552-art/jieshu` 的 `nat.sh`，并在 jieshu 项目完成验收。对照 `jieshu/nat.sh` 与 `ceshi/nat.sh`，二者默认出口 `WG_IF=wg-exit`、`WG_PORT=51820`、`WG_ADDR=10.66.66.2/24`，采用 WG 及内核 IPv4 FORWARD/MASQUERADE，协议无关，因此可以承载 VLESS 或 HY2 的 WG-NAT 出口（须确保各个 VPS 独立 Peer 与不同 `AllowedIPs`）。本项目此前 `helan` 的真实客户端出口 IP、WireGuard 断线阻断/恢复与标记路由均经过实测，支持“现成出口已经可用于 HY2”的结论。
+操作者确认独立 NAT 出口机已安装 `Promise55212/jieshu` 的 `nat.sh`，并在 jieshu 项目完成验收。对照 `jieshu/nat.sh` 与 `ceshi/nat.sh`，二者默认出口 `WG_IF=wg-exit`、`WG_PORT=51820`、`WG_ADDR=10.66.66.2/24`，采用 WG 及内核 IPv4 FORWARD/MASQUERADE，协议无关，因此可以承载 VLESS 或 HY2 的 WG-NAT 出口（须确保各个 VPS 独立 Peer 与不同 `AllowedIPs`）。本项目此前 `helan` 的真实客户端出口 IP、WireGuard 断线阻断/恢复与标记路由均经过实测，支持“现成出口已经可用于 HY2”的结论。
 
 唯一明显管理层差异是 Peer 探测的 Helper/Timer 前缀：`jieshu` 用 `vr_wg_peer_probe.sh` / `vr-wg-...`，HY2 用 `hy2_wg_peer_probe.sh` / `hy2-wg-...`。之前 HY2 附带的 NAT Peer 验收器默认按 HY2 前缀查 Timer，并可能误动 jieshu 既有任务，**属于测试工具适配问题，非 NAT 不兼容**。现在重写为默认只读、自动识别实际安装来源、无需重做 NAT 验收；`--probe` 仅可选调用现成 Helper，不启停定时器。**不能把操作者对 jieshu 的验收声明自动延伸成 HY2 对 NAT 机器异常冷启动的全新真机证据**；如需要此专项仍需另一套隔离测试。
 
