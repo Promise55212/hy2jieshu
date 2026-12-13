@@ -53,6 +53,70 @@ class Ownership(unittest.TestCase):
                 patch.object(subprocess, "run", return_value=live), self.assertRaises(G["GuardError"]):
             G["restore"]()
 
+    def test_recover_subset_but_reject_changed_or_duplicate_rules(self):
+        state = G["mutate"](G["empty_state"](), 40100, "ban", ["192.0.2.1"], OWNER)
+        state = G["mutate"](state, 40100, "pause", [], "-")
+        address = {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                             "right": "192.0.2.1"}}
+        row = {"chain": "pre", "comment": G["stamped"](state, "ban:40100:192.0.2.1/32"),
+               "expr": [address, {"match": {"op": "==", "right": 40100,
+                        "left": {"payload": {"protocol": "udp", "field": "dport"}}}},
+                        {"counter": {"bytes": 500}}, {"drop": None}]}
+
+        def check(*rows, recovery=True):
+            data = json.dumps({"nftables": [{"rule": r} for r in rows]})
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, data)):
+                return G["verify_live"](state, recovery=recovery)
+
+        self.assertFalse(check())
+        self.assertFalse(check(row))
+        with self.assertRaises(G["GuardError"]):
+            check(row, recovery=False)
+        with self.assertRaises(G["GuardError"]):
+            check(row, row)
+        with self.assertRaises(G["GuardError"]):
+            check(dict(row, expr=row["expr"][:-1] + [{"accept": None}]))
+        address["match"]["right"] = "192.0.2.99"
+        with self.assertRaises(G["GuardError"]):
+            check(row)
+
+    def test_equivalent_source_formats(self):
+        parse = G["source_networks"]
+        want = parse("192.0.2.0/31")
+        self.assertEqual(want, parse({"set": ["192.0.2.1", "192.0.2.0"]}))
+        self.assertEqual(want, parse({"range": ["192.0.2.0", "192.0.2.1"]}))
+        self.assertEqual(want, parse({"prefix": {"addr": "192.0.2.0", "len": 31}}))
+
+    def test_restore_never_writes_on_failed_inventory_or_broken_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "state.json"
+            with patch.dict(G["restore"].__globals__, STATE=path,
+                            apply=lambda _: self.fail("unexpected write")), \
+                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+                path.write_text("{")
+                with self.assertRaises(G["GuardError"]):
+                    G["restore"]()
+                run.assert_not_called()
+                path.write_text(json.dumps(G["empty_state"]()))
+                with self.assertRaises(G["GuardError"]):
+                    G["restore"]()
+
+    def test_global_ipv6_unban_after_expiry(self):
+        state = G["mutate"](G["empty_state"](), 40100, "ban", ["2001:db8::1"], "-")
+        action = MENU["firewall_action"]
+        api = SimpleNamespace(Failure=RuntimeError)
+        calls = []
+        with patch.dict(MENU["HELPER"], snapshot=lambda *_: ({}, None, "")), \
+                patch.dict(G, load=lambda: state), \
+                patch.dict(action.__globals__, node_rows=lambda _: [], field=lambda *_: "2001:db8::1",
+                           confirm=lambda _: True, dispatch=lambda *args: calls.append(args)):
+            action(api, "black-del", "移出", "40100", None)
+            self.assertEqual(calls[0][3]["HY2_GUARD_OWNER"], "-")
+            self.assertEqual(calls[0][-1], ["2001:db8::1/128"])
+            with patch.dict(G, load=G["empty_state"]), self.assertRaises(RuntimeError):
+                action(api, "black-add", "加入", "40100", None)
+            self.assertEqual(len(calls), 1)
+
     def test_main_and_temp_scopes(self):
         node = dict(kind="hy2", main=True, instance=OWNER, label="HY2")
         api = SimpleNamespace(Failure=RuntimeError)

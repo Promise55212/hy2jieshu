@@ -372,6 +372,8 @@ def scope(api, p, family, target, selected, *, addresses=(), creating=False, rem
     if "!" in rows.values():
         raise api.Failure("运行与持久化归属不一致或标记异常")
     if addresses:
+        if family != "guard" and any(":" in a for a in addresses):
+            raise api.Failure("通用黑名单仅支持 IPv4")
         requested = set(addresses if family == "guard" else (a.removesuffix("/32") for a in addresses))
         rows = {a:v for a,v in rows.items() if a in requested}
         if creating and rows:
@@ -630,11 +632,11 @@ def firewall_action(api, operation, label, selected_port, node):
     env = {"PORT": p, "P": p}
     addresses = []
     if operation in ("black-add", "black-del"):
-        addresses = field("IPv4 或规范 CIDR，多个用空格分隔").split()
+        addresses = field("来源 IP 或规范 CIDR，多个用空格分隔").split()
         if not addresses:
             raise api.Failure("至少输入一个来源地址。")
-        network = ipaddress.ip_network if hy2 else ipaddress.IPv4Network
-        addresses = [str(network(item)) for item in addresses]
+        # scope selects the actual backend, including independent HY2 bans after expiry.
+        addresses = [str(ipaddress.ip_network(item)) for item in addresses]
         env["IPS"] = " ".join(addresses)
     if operation == "white-set":
         protocols = [("TCP", "tcp"), ("UDP", "udp"), ("TCP 和 UDP", "both")]
