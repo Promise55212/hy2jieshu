@@ -17,7 +17,7 @@
 | 选装 SOCKS5 | 只选择 SOCKS5，或在已装 HY2 的 VPS 补装。 |
 | 旧版或独立安装 | 使用现有组件原生入口维护。组合安装器检测到冲突会退出。 |
 
-NAT 出口使用冻结版 [jieshu](https://github.com/Promise55212/jieshu/tree/e4b244fd42306968c3c25e6441262779cdaf5191)。同一个 NAT 可以接入多个 VPS，HY2 和 VLESS 各使用独立公钥和 WireGuard 地址。
+NAT 出口使用冻结版 [jieshu](https://github.com/Promise55212/jieshu/tree/e71234bf7db30052047cc45c56fae559ae9705bd)。同一个 NAT 可以接入多个 VPS，HY2 和 VLESS 各使用独立公钥和 WireGuard 地址。
 
 ## 日常维护
 

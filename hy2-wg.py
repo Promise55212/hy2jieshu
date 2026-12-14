@@ -34,7 +34,7 @@ MARK = 2333
 FAIL_METRIC = 42760
 ROUTE_METRIC = 10
 PLACEHOLDER = ipaddress.IPv4Interface("10.66.66.1/24")
-NAT_REF = "e4b244fd42306968c3c25e6441262779cdaf5191"
+NAT_REF = "e71234bf7db30052047cc45c56fae559ae9705bd"
 NAT_SHA = "86464dee1caa60572069b5b0c21e8d756a12b9fa8a41a3757b991ce3a5c71422"
 COORDINATOR_SHA = "16cb42f162fee310b3bd5bc37dcac5830cc44eee3558126bb3ee111ef37248de"
 # Only for existing managed exits. The upstream build differs in its callback URL.
