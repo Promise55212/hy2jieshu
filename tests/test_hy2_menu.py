@@ -67,16 +67,16 @@ class MenuTests(unittest.TestCase):
         originals = (
             (MENU, "choose", "32bf88d01b3f4bde27c6ffad7cf9d893fc1c52ab1279df985d75500d935c0955"),
             (MENU, "choose_number", "c40c6e87c549ce3b82632669a8df4aa527836f8c4721ca45ee9fec4388851dd5"),
-            (MENU, "submenu", "ed0adee8d1710c4b1ec578d5b6e52382daebdab5ee93f2f3bf6ff2ead2bc7724"),
+            (MENU, "submenu", "8beae6c7df6f06d9a51f178b83e2fc68de938938b847722a7e073bd7f92a7291"),
             (MENU, "confirm", "b63e1de9b6a2c69791f8f3088542e330bf548f07413c9c3654023342b693e784"),
-            (MENU, "auto_limit_options", "26ed779e2b6c76944b7480a97b55e6bf96a26c0d0293bff5210c9accf31f8fb3"),
+            (MENU, "auto_limit_options", "4fbe123da227ffd62134657ce85248c8f7d874869ac3501b54982a46c77de100"),
             (MENU, "live_limit", "7c9258108e01a1ccb514e4722b9526c81483024fc993e8f86e28b57046d3971b"),
             (VIEWS, "timestamp", "1d9de7396ee0b6f1528919d4abfc1dc4ecf57af8060cc82316f3cbca35d62966"),
             (VIEWS, "wrap_line", "11fe24982587397ac7c85f4df50573a63e299299a60d2abe409a8922469f9e76"),
             (VIEWS, "render_table", "2401b8240fc53753220b71879fb49c68dcdc0d6b1384693843e1e66207d9a2e3"),
             (VIEWS, "render_wg", "940fb8c8913ae0c640debe5f5227c23fd4604c94818e4b1fc902a027fe152412"),
-            (VIEWS, "render_limit_status", "eba44ad26bdcd389dd8ac17e39a6141ec9db4b7a200f0d56a28030a67174c063"),
-            (VIEWS, "render_limit_summary", "3a081407ef19404ea879ced848385b0f6592e9514867e44e40bbd98038e841a4"),
+            (VIEWS, "render_limit_status", "e896e7141ffc8a73f02ec535c585bff5341e18d387b1581ca0f0033cb94f0177"),
+            (VIEWS, "render_limit_summary", "d447fb3f604856a093c116ed178cdd76ef5e79a588c4dc1d4e6d21f618c3fb5c"),
             (VIEWS, "socks_detail", "6deb4a13330f9e88bde1c82014b61a609bedf503e64ba01399ea730368fc4e6b"),
         )
         for namespace, name, expected in originals:
@@ -112,6 +112,8 @@ class MenuTests(unittest.TestCase):
                     VIEWS["render"]([node("WG-NAT", 40111, expires=1796995845, ttl=500, wg="正常")])
                 raw = out.getvalue()
                 plain = re.sub(r"\x1b\[[0-9;]*m", "", raw).splitlines()
+                self.assertIn("[专] 节点专属", plain[0])
+                plain = plain[1:]
                 self.assertEqual(plain[0].count("┳"), 14)
                 self.assertEqual(plain[-1].count("┻"), 14)
                 self.assertTrue(all(row.count("│") == 14 for row in plain if row.startswith("┃")))
@@ -265,7 +267,7 @@ class MenuTests(unittest.TestCase):
             "为全部 SOCKS5 节点设置自动限速", "解除本机全部端口限速", "返回",
         ])
         self.assertEqual(apply.call_args_list, [
-            call(app, nodes[index][1], "portbw", "auto", "set", str(port), *expected, landing=landing)
+            call(app, nodes[index][1], "portbw", "auto", "set", str(port), *expected, landing=landing, env={"JIESHU_EXPECT_POLICY":"null"})
             for index, port, landing in ((1, 52102, "nat"), (0, 52101, "local"), (2, 52103, None))
         ])
         self.assertEqual(output.count("已更新 1 个端口，未更新 0 个。"), 3)
@@ -279,10 +281,10 @@ class MenuTests(unittest.TestCase):
         with patch.dict(MENU, {"node_rows": Mock(return_value=nodes), "owned_command": apply}):
             output, prompts = self.simulate(lambda: MENU["batch_limit"](app), [
                 "2", "3", "1", "n", "3", "2", "8", "9", "85", "5s", "2", "3", "20s", "7s", "y",
-                "4", "n", "4", "y", "0",
+                "4", "5",
             ])
         self.assertIn("没有可选的普通 HY2 临时节点。", output)
-        self.assertEqual(prompts.count("确定解除本机全部端口限速（包括节点专属限速和独立限速）？ [y/N] "), 2)
+        self.assertNotIn("输入 全部 确认", output)
         self.assertIn("端口 52101 未更新：端口已有独立限速", output)
         self.assertIn("已更新 1 个端口，未更新 1 个。", output)
         self.assertEqual(apply.call_count, 2)
@@ -290,7 +292,7 @@ class MenuTests(unittest.TestCase):
             self.assertEqual(request.args, (app, target, "portbw", "auto", "set", target["port"],
                 "--up", "8", "--down", "9", "--trigger", "85", "--after", "5s", "--auto-up", "2",
                 "--auto-down", "3", "--hold", "20s", "--cooldown", "7s"))
-        app.script.assert_called_once_with("portbw-install.sh", "clear")
+        app.script.assert_not_called()
 
     def test_batch_limit_rejects_ssh_protected_and_cross_type_duplicate_ports(self):
         app = api("portbw", "socks5")

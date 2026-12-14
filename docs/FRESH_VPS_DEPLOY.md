@@ -23,7 +23,7 @@ bash hy2jieshu.sh --ref "$FULL_COMMIT_SHA" setup hy2 wg traffic guard abuse port
 
 「高级 WG-NAT 部署」可自定义 VPS 的 WG UDP 端口。由 NAT 发起时可填写独立的 VPS WG 地址，留空沿用 HY2 域名。由 VPS 发起时可指定新 NAT 的固定监听端口及公网映射，留空公网映射时由 NAT 检测。已有 NAT 接口需事先有固定监听端口。安装完成后仍可从「WG 出口管理 → 双端登记」获取登记命令。
 
-NAT 机使用 `jieshu-wg status wg-exit` 查询 Peer，用 `jieshu-wg --help` 查看操作。删除时使用 `jieshu-wg delete wg-exit PEER --expect-key PUBLIC_KEY` 明确指定对象。已有 VLESS VPS 和 HY2 VPS 可各占一个 Peer，共用这个出口。NAT 管理命令详见 [冻结版 jieshu WG 文档](https://github.com/Promise55212/jieshu/blob/e4b244fd42306968c3c25e6441262779cdaf5191/docs/wg-nat-recovery.md)。
+NAT 机使用 `jieshu-wg status wg-exit` 查询 Peer，用 `jieshu-wg --help` 查看操作。删除时使用 `jieshu-wg delete wg-exit PEER --expect-key PUBLIC_KEY` 明确指定对象。已有 VLESS VPS 和 HY2 VPS 可各占一个 Peer，共用这个出口。NAT 管理命令详见 [冻结版 jieshu WG 文档](https://github.com/Promise55212/jieshu/blob/e71234bf7db30052047cc45c56fae559ae9705bd/docs/wg-nat-recovery.md)。
 
 HY2 将 TCP 和 UDP 出站绑定到 `wg-nat`。OIF 策略表保留 `prohibit` 路由，独立 IPv6 OIF 规则阻断该接口的 IPv6 出站。WireGuard 协调器负责 Peer 握手、端点和接口恢复。使用 `hy2jieshu wg health` 核验握手和实际出口。
 
@@ -42,6 +42,12 @@ HY2 将 TCP 和 UDP 出站绑定到 `wg-nat`。OIF 策略表保留 `prohibit` �
 | SOCKS5 | `socks5 list`、`socks5 ip-show PORT`、`socks5 access PORT 7` |
 
 TBF 菜单和 CLI 使用 Mbps。每节点策略带有独立标识，永久删除节点时只清理它登记的策略。用全局 CLI 建立的独立策略由其所有者处理。SOCKS5 独立处理 TCP，按需安装，HY2 使用自身出站。
+
+总览中 [专] 为节点专属，[独] 为独立端口，[混] 为混合归属，[!] 需核查。临时节点菜单仅修改本实例专属规则。主菜单新建时可选择归属，修改时沿用原归属。黑名单逐条核对，混合时分组移出。批量解除逐端口执行，中途失败请先重新查询。
+
+HY2 永久主节点的 UDP 访问规则仍独立。原有合法无标记规则也保持独立，删除、到期和复用端口后仍可能限制新节点。临时节点专属访问规则在原 guard 状态中增加可选的 `owners` 映射，与 nft 注释核对；TBF 继续使用 `PORTBW_OWNER`。升级时一并更新已安装的 guard 和 TBF。若提示版本不符，先完成更新再操作，勿用旧程序重写新规则。
+
+单向调速保留原模式和另一方向状态。自动限速保护期间仍按降档速度运行，保护结束后恢复新基础速度，原冷却截止时间不变。
 
 ## 更新、续办与恢复
 
