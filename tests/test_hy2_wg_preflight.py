@@ -1,15 +1,52 @@
 """Check how the HY2 installer handles policy routing table queries."""
+import hashlib
+import tempfile
 import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 SOURCE = Path(__file__).resolve().parents[1] / "hy2-wg.py"
 SPEC = importlib.util.spec_from_file_location("hy2_wg", SOURCE)
 wg = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(wg)
+
+
+class CoordinatorRefreshTests(unittest.TestCase):
+    def test_known_pair_only_for_registered_entry_refresh(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            shared, installed = root / "jieshu-wg", root / "hy2-wg"
+            record = root / "state.json"
+            record.write_text('{"role":"vps"}')
+            installed.write_bytes(b"verified entry")
+            upstream = SOURCE.with_name("wg-reconcile.py").read_bytes().replace(
+                b"Promise55212/jieshu", b"liucong552-art/jieshu")
+            shared.write_bytes(upstream)
+            engine = {"Interface": lambda name: SimpleNamespace(state=lambda: json.loads(record.read_text()))}
+            with patch.multiple(wg, SHARED=shared, BIN=root, RECORD=record, WG_DIR=root,
+                                UPSTREAM_HY2_WG_SHA=hashlib.sha256(installed.read_bytes()).hexdigest()):
+                wg.check_local_coordinator("refresh", engine)
+                with self.assertRaises(ValueError):
+                    wg.check_local_coordinator("install", engine)
+                record.write_text('{"role":"exit"}')
+                with self.assertRaises(ValueError):
+                    wg.check_local_coordinator("refresh", engine)
+                record.write_text('{"role":"vps"}')
+                (root / "wg-exit.jieshu").mkdir()
+                with self.assertRaises(ValueError):
+                    wg.check_local_coordinator("refresh", engine)
+                (root / "wg-exit.jieshu").rmdir()
+                installed.write_bytes(b"unknown")
+                with self.assertRaises(ValueError):
+                    wg.check_local_coordinator("refresh", engine)
+                installed.write_bytes(b"verified entry")
+                shared.write_bytes(upstream + b"\n")
+                with self.assertRaises(ValueError):
+                    wg.check_local_coordinator("refresh", engine)
 
 
 class RouteTablePreflightTests(unittest.TestCase):

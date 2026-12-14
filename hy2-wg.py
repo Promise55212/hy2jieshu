@@ -37,7 +37,8 @@ PLACEHOLDER = ipaddress.IPv4Interface("10.66.66.1/24")
 NAT_REF = "e71234bf7db30052047cc45c56fae559ae9705bd"
 NAT_SHA = "86464dee1caa60572069b5b0c21e8d756a12b9fa8a41a3757b991ce3a5c71422"
 COORDINATOR_SHA = "16cb42f162fee310b3bd5bc37dcac5830cc44eee3558126bb3ee111ef37248de"
-# Only for existing managed exits. The upstream build differs in its callback URL.
+# The upstream coordinator differs only in its receiver bootstrap URL.
+UPSTREAM_HY2_WG_SHA = "5fc0381b615afe67c3132342a4660b4ee9f24c143f1aaa1340d029817b59c0f6"
 EXIT_COORDINATOR_SHAS = (COORDINATOR_SHA, "9f7ceb164df70a1d2008e54de762ed52be972975a9702f3e65ff3afd8123b625")
 
 
@@ -133,6 +134,25 @@ def guard(down=False):
             "table", TABLE, "metric", ROUTE_METRIC)
 
 
+def check_local_coordinator(action, engine):
+    if not os.path.lexists(SHARED):
+        return
+    if SHARED.is_symlink() or not SHARED.is_file():
+        raise ValueError("本机 WireGuard 协调器文件异常。")
+    digest = hashlib.sha256(SHARED.read_bytes()).hexdigest()
+    if digest == COORDINATOR_SHA:
+        return
+    # Only refresh an existing, verified HY2 entry. Never claim a shared exit.
+    installed = BIN / "hy2-wg"
+    if (action == "refresh" and digest in EXIT_COORDINATOR_SHAS
+            and RECORD.is_file() and not os.path.lexists(WG_DIR / "wg-exit.jieshu")
+            and installed.is_file() and not installed.is_symlink()
+            and hashlib.sha256(installed.read_bytes()).hexdigest() == UPSTREAM_HY2_WG_SHA
+            and engine["Interface"](IFACE).state()["role"] == "vps"):
+        return
+    raise ValueError("本机已有其他版本的 WireGuard 协调器。")
+
+
 def install(action, port):
     if not 1 <= port <= 65535:
         raise ValueError("WireGuard 端口超出范围。")
@@ -155,8 +175,7 @@ def install(action, port):
                 check_route_table(family)
             if run("ss", "-H", "-lun", f"sport = :{port}", capture=True):
                 raise ValueError(f"UDP {port} 已被占用。")
-        if SHARED.exists() and hashlib.sha256(SHARED.read_bytes()).hexdigest() != COORDINATOR_SHA:
-            raise ValueError("本机已有其他版本的 WireGuard 协调器。")
+        check_local_coordinator(action, engine)
         engine["install"]()
         write = engine["write_file"]
         write(BIN / "hy2-wg", Path(__file__).read_text(encoding="utf-8"), 0o755)
